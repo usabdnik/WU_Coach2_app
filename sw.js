@@ -1,7 +1,6 @@
 // Service Worker для WU Coach PWA - Offline-First кэширование
-// Версия: 1.0.0
 
-const CACHE_NAME = 'wu-coach-v5-record-labels';
+const CACHE_NAME = 'wu-coach-v9-goals-summary';
 const CACHE_URLS = [
     './',
     './index.html',
@@ -24,119 +23,57 @@ const CACHE_URLS = [
     './icons/icon-512x512.png'
 ];
 
-// Установка Service Worker - кэшируем все статические ресурсы
-self.addEventListener('install', (event) => {
-    console.log('✅ Service Worker: Установка...');
+const SDK_URL = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2';
 
-    event.waitUntil(
-        caches.open(CACHE_NAME)
-            .then((cache) => {
-                console.log('📦 Service Worker: Кэширование файлов приложения');
-                return cache.addAll(CACHE_URLS);
-            })
-            .then(() => {
-                console.log('✅ Service Worker: Установлен и готов к работе');
-                return self.skipWaiting(); // Активируем сразу
-            })
-            .catch((error) => {
-                console.error('❌ Service Worker: Ошибка кэширования:', error);
-            })
-    );
+// Запросы с reload обходят HTTP-кэш предыдущей версии Pages. При ошибке
+// addAll установка прерывается, поэтому рабочий кэш остаётся на месте.
+self.addEventListener('install', event => {
+    event.waitUntil((async () => {
+        const cache = await caches.open(CACHE_NAME);
+        const requests = CACHE_URLS.map(path => new Request(new URL(path, self.registration.scope), { cache: 'reload' }));
+        await cache.addAll(requests);
+        await self.skipWaiting();
+    })());
 });
 
-// Активация Service Worker - удаляем старые кэши
-self.addEventListener('activate', (event) => {
-    console.log('✅ Service Worker: Активация...');
-
-    event.waitUntil(
-        caches.keys()
-            .then((cacheNames) => {
-                return Promise.all(
-                    cacheNames.map((cacheName) => {
-                        if (cacheName !== CACHE_NAME) {
-                            console.log('🗑️ Service Worker: Удаление старого кэша:', cacheName);
-                            return caches.delete(cacheName);
-                        }
-                    })
-                );
-            })
-            .then(() => {
-                console.log('✅ Service Worker: Активирован');
-                return self.clients.claim(); // Перехватываем управление сразу
-            })
-    );
+self.addEventListener('activate', event => {
+    event.waitUntil((async () => {
+        const names = await caches.keys();
+        await Promise.all(names.filter(name => name.startsWith('wu-coach-v') && name !== CACHE_NAME)
+            .map(name => caches.delete(name)));
+        await self.clients.claim();
+    })());
 });
 
-// Перехват fetch запросов - стратегия кэширования
-self.addEventListener('fetch', (event) => {
+async function loadSDK(request) {
+    const cache = await caches.open(CACHE_NAME);
+    let response;
+    try {
+        response = await fetch(request);
+    } catch (error) {
+        const cached = await cache.match(request);
+        if (cached) return cached;
+        throw error;
+    }
+    if (response.ok || response.type === 'opaque') {
+        try {
+            await cache.put(request, response.clone());
+        } catch (error) {
+            console.warn('Не удалось сохранить SDK для офлайн-режима', error);
+        }
+    }
+    return response;
+}
+
+// Только оболочка этого приложения и его SDK. Остальные запросы, включая
+// чтение и запись персональных данных, остаются в ведении браузера.
+self.addEventListener('fetch', event => {
     const { request } = event;
-    const url = new URL(request.url);
-
-    // Данные API хранятся в localStorage приложения. Устаревший HTTP-кэш
-    // не должен подменять ошибку сети успешной загрузкой старых замеров.
-    if (request.method !== 'GET' || url.hostname.endsWith('.supabase.co')) return;
-
-    // Только SDK: сеть с fallback на кэш, без ответов рабочей базы.
-    if (url.hostname === 'cdn.jsdelivr.net') {
-        event.respondWith(
-            fetch(request)
-                .then((response) => {
-                    // Кэшируем успешный ответ
-                    const responseClone = response.clone();
-                    caches.open(CACHE_NAME).then((cache) => {
-                        cache.put(request, responseClone);
-                    });
-                    return response;
-                })
-                .catch(() => {
-                    // Если сеть недоступна, берем из кэша
-                    return caches.match(request)
-                        .then((cachedResponse) => {
-                            if (cachedResponse) {
-                                console.log('📴 Service Worker: Загружено из кэша (offline):', request.url);
-                                return cachedResponse;
-                            }
-                            // Если в кэше нет - возвращаем ошибку
-                            return new Response('Offline: ресурс недоступен', {
-                                status: 503,
-                                statusText: 'Service Unavailable'
-                            });
-                        });
-                })
-        );
+    if (request.method !== 'GET' || new URL(request.url).hostname.endsWith('.supabase.co')) return;
+    if (request.url === SDK_URL) {
+        event.respondWith(loadSDK(request));
         return;
     }
-
-    // Статические файлы PWA - Cache First (быстрая загрузка)
-    event.respondWith(
-        caches.match(request)
-            .then((cachedResponse) => {
-                if (cachedResponse) {
-                    return cachedResponse;
-                }
-
-                // Если нет в кэше - загружаем с сети
-                return fetch(request)
-                    .then((response) => {
-                        // Кэшируем только успешные GET запросы
-                        if (request.method === 'GET' && response.status === 200) {
-                            const responseClone = response.clone();
-                            caches.open(CACHE_NAME).then((cache) => {
-                                cache.put(request, responseClone);
-                            });
-                        }
-                        return response;
-                    })
-                    .catch((error) => {
-                        console.warn('⚠️ Service Worker: Ошибка загрузки:', request.url, error);
-
-                        // Для HTML возвращаем index.html из кэша (offline fallback)
-                        if (request.destination === 'document') {
-                            return caches.match('./index.html');
-                        }
-
-                        throw error;
-                    });
-            })
-    );
+    if (!CACHE_URLS.some(path => new URL(path, self.registration.scope).href === request.url)) return;
+    event.respondWith(caches.open(CACHE_NAME).then(async cache => (await cache.match(request)) || fetch(request)));
 });

@@ -155,6 +155,114 @@
             padding: 15px;
         }
 
+        /* Общие фильтры остаются над сводкой, заголовки столбцов — над результатами. */
+        .goals-open {
+            display: flex;
+            flex-direction: column;
+            min-height: 0;
+            height: 100vh;
+            height: 100dvh;
+            padding-bottom: 0;
+        }
+
+        .goals-open .container {
+            flex: 1;
+            overflow-y: auto;
+            padding: 0 12px 16px;
+        }
+
+        .goals-open .bottom-nav { position: static; }
+        .goals-open #seasonIndicator,
+        .goals-open #groupStatsBar { display: none !important; }
+
+        .goals-summary {
+            width: 100%;
+            max-width: 880px;
+            margin: auto;
+            table-layout: fixed;
+            border-spacing: 0;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .goals-summary caption {
+            text-align: left;
+            padding: 18px 4px 14px;
+            font-size: 20px;
+            font-weight: 700;
+        }
+
+        .goals-summary caption span {
+            display: block;
+            margin-top: 5px;
+            color: #a7aec2;
+            font-size: 13px;
+            font-weight: 400;
+        }
+
+        .goals-summary thead th {
+            position: sticky;
+            top: 0;
+            background: #282d3e;
+            color: #c6ccdd;
+            padding: 11px 1px;
+            font-size: 12px;
+        }
+
+        .goals-summary thead th:first-child {
+            text-align: left;
+            width: 46%;
+            padding-left: 10px;
+            border-radius: 10px 0 0 10px;
+        }
+
+        .goals-summary thead th:last-child { border-radius: 0 10px 10px 0; }
+        .goals-summary tbody :is(th, td) { border-bottom: 1px solid #292e3d; }
+
+        .goals-summary button {
+            display: block;
+            width: 100%;
+            padding: 13px 4px 13px 10px;
+            border: 0;
+            background: none;
+            color: white;
+            font-size: 15px;
+            font-weight: 600;
+            text-align: left;
+            overflow-wrap: anywhere;
+            cursor: pointer;
+        }
+
+        .goals-summary button span {
+            display: block;
+            margin-top: 4px;
+            color: #85baff;
+            font-size: 13px;
+            font-weight: 400;
+            line-height: 1.3;
+        }
+
+        .goals-summary td {
+            text-align: center;
+            font-size: 19px;
+            font-weight: 600;
+        }
+
+        .goals-summary time {
+            display: block;
+            font-size: 11px;
+            line-height: 13px;
+            font-weight: 400;
+            color: #a1a8bc;
+            margin-top: 3px;
+        }
+
+        .goals-summary tr:has(time) td:not(:has(time)) { padding-bottom: 16px; }
+        .goals-summary .no-data { color: #9299ae; font-weight: 400; }
+        @media (max-width: 359px) {
+            .goals-summary thead th { font-size: 11px; }
+            .goals-summary button { padding-left: 5px; font-size: 14px; }
+        }
+
         .athlete-card {
             background: #1a1d29;
             border-radius: 12px;
@@ -1645,11 +1753,11 @@
 
     <!-- Нижняя навигация -->
     <div class="bottom-nav">
-        <button class="nav-item active" data-nav="athletes">
+        <button class="nav-item active" data-nav="athletes" aria-current="page" onclick="showRosterView('athletes')">
             <div class="nav-icon">👤</div>
             <div>Ученики</div>
         </button>
-        <button class="nav-item" data-nav="goals">
+        <button class="nav-item" data-nav="goals" onclick="showRosterView('goals')">
             <div class="nav-icon">🎯</div>
             <div>Цели</div>
         </button>
@@ -1995,6 +2103,8 @@
         let goalsData = [];
         let pendingChanges = [];
         let currentFilter = 'all';
+        let rosterView = 'athletes';
+        let rosterRenderId = 0;
         let currentSeason = null;
         let isSyncing = false;
         let recordsEditingSeason = null;
@@ -2007,7 +2117,7 @@
         let subscriptionCache = null; // {data: [...], timestamp: Date}
 
         // Available groups (can be modified as needed)
-        const AVAILABLE_GROUPS = ['М-19', 'М-117', 'М-118', 'А-29', 'А-218', 'А-219'];
+        const AVAILABLE_GROUPS = ['М-19', 'М-117', 'М-118', 'А-29', 'А-217', 'А-218', 'А-219'];
 
         // Log History System (для панели диагностики)
         let logHistory = [];
@@ -2058,25 +2168,45 @@
             return `${year}-${String(month).padStart(2, '0')}-15`;
         }
 
+        // Журнал и сводка должны одинаково выбирать последний замер даже при правках за один день.
+        function* datedMeasurements(athlete) {
+            const rows = (athlete.performanceHistory || []).filter(row => row && (row.athlete_id == null || row.athlete_id == athlete.id)).sort((a, b) =>
+                String(a.recorded_at).localeCompare(String(b.recorded_at)) ||
+                String(a.updated_at || '').localeCompare(String(b.updated_at || '')) ||
+                String(a.id).localeCompare(String(b.id))
+            );
+            for (const row of rows) {
+                const field = row.field || getExerciseFieldName(String(row.exercises?.name || ''));
+                const season = performanceSeason(row.recorded_at);
+                if (!season || !JOURNAL_EXERCISES.some(ex => ex.field === field)) continue;
+                if (typeof row.value !== 'number' && !(typeof row.value === 'string' && /^\d+(?:\.0+)?$/.test(row.value.trim()))) continue;
+                const value = Number(row.value);
+                const kg = row.additional_weight_kg ?? 0;
+                if (!Number.isSafeInteger(value) || value < 0 || (kg !== 0 && !/^0(?:\.0+)?$/.test(String(kg)))) continue;
+                yield { id: row.id, season, month: row.recorded_at.slice(0, 7), field, value };
+            }
+        }
+
+        function latestBasicMeasurements(athlete, currentMonth) {
+            const latest = {};
+            for (const { field, month, value } of datedMeasurements(athlete)) {
+                // Месячный замер из журнала датируется 15-м числом даже в начале месяца.
+                if (month <= currentMonth) latest[field] = { value, month };
+            }
+            return latest;
+        }
+
         function rebuildSeasonPerformance(athlete) {
             athlete.performance = MONTHS.map(month => ({ month, pullUps: null, pushUps: null, dips: null }));
             athlete.records = { pullUps: {}, pushUps: {}, dips: {} };
             athlete.performanceIds = {};
-            // Последний датированный замер месяца; порядок ответа сервера значения не имеет.
-            [...(athlete.performanceHistory || [])].sort((a, b) =>
-                String(a.recorded_at).localeCompare(String(b.recorded_at)) ||
-                String(a.updated_at || '').localeCompare(String(b.updated_at || '')) ||
-                String(a.id).localeCompare(String(b.id))
-            ).forEach(row => {
-                const field = row.field || getExerciseFieldName(row.exercises?.name || '');
-                if (performanceSeason(row.recorded_at) !== currentSeason.name || !['pullUps', 'pushUps', 'dips'].includes(field)) return;
-                const monthIndex = (Number(row.recorded_at.slice(5, 7)) + 3) % 12;
-                const value = Number(row.value);
-                if (!Number.isFinite(value) || value < 0) return;
+            for (const { id, season, month, field, value } of datedMeasurements(athlete)) {
+                if (season !== currentSeason.name) continue;
+                const monthIndex = (Number(month.slice(5)) + 3) % 12;
                 athlete.performance[monthIndex][field] = value;
                 athlete.records[field][MONTHS[monthIndex]] = value;
-                athlete.performanceIds[`${monthIndex}:${field}`] = row.id;
-            });
+                athlete.performanceIds[`${monthIndex}:${field}`] = id;
+            }
         }
 
         function isLegacyPerformanceChange(change) {
@@ -2155,18 +2285,19 @@
             return true;
         }
 
-        function queuePerformanceValues(athlete, values, season) {
+        function queuePerformanceValues(athlete, values, season, queue = pendingChanges) {
             if (!hasStorageWriteLock || !seasonDataReady) throw new Error('Это окно не может изменять замеры');
             if (season !== currentSeason.name || isSyncing) throw new Error('Откройте замеры заново после синхронизации');
             const rows = [];
             const exerciseNames = { pullUps: 'Подтягивания', pushUps: 'Отжимания от пола', dips: 'Отжимания от брусьев' };
             for (const entry of values) {
                 const { monthIndex, field } = entry;
-                const value = entry.value ?? 0;
+                if (entry.value == null) continue;
+                const value = entry.value;
                 if (!Object.prototype.hasOwnProperty.call(exerciseNames, field) || !Number.isInteger(monthIndex) || monthIndex < 0 || monthIndex > 11 ||
                     !Number.isSafeInteger(value) || value < 0) throw new Error('Введите целое неотрицательное число повторений');
                 const previous = athlete.performance[monthIndex][field];
-                if (value === previous || (entry.value === null && previous === null)) continue;
+                if (value === previous) continue;
                 const exercise = exercisesData.find(e => e.name === exerciseNames[field]);
                 if (!exercise) throw new Error('Сначала загрузите список упражнений через синхронизацию');
                 const existingId = athlete.performanceIds[`${monthIndex}:${field}`];
@@ -2181,10 +2312,31 @@
                 const index = athlete.performanceHistory.findIndex(p => p.id === row.id);
                 if (index < 0) athlete.performanceHistory.push(row);
                 else athlete.performanceHistory[index] = { ...athlete.performanceHistory[index], ...row };
-                pendingChanges.push({ type: 'performance', athleteId: athlete.id, season, data: { ...row } });
+                queue.push({ type: 'performance', athleteId: athlete.id, season, data: { ...row } });
             }
             rebuildSeasonPerformance(athlete);
+            if (queue === pendingChanges) calculateAllTimeRecords();
+        }
+
+        function savePerformanceEdit(athlete, values, season, studentData = null) {
+            // История и очередь становятся видны вместе, только после успешной записи.
+            const draft = { ...athlete, ...studentData, performanceHistory: athlete.performanceHistory.slice() };
+            const queue = pendingChanges.slice();
+            queuePerformanceValues(draft, values, season, queue);
+            if (studentData) queue.push({
+                type: 'athlete',
+                athleteId: athlete.id,
+                athleteName: `${athlete.lastName} ${athlete.firstName}`,
+                data: studentData
+            });
+            if (!saveToLocalStorage({
+                athletesData: athletesData.map(a => a === athlete ? draft : a),
+                pendingChanges: queue, exercisesData, goalsData
+            })) return false;
+            Object.assign(athlete, draft);
+            pendingChanges = queue;
             calculateAllTimeRecords();
+            return true;
         }
 
         // Рассчитываем all-time рекорды из истории ВСЕХ сезонов.
@@ -2193,12 +2345,9 @@
 
             athletesData.forEach(athlete => {
                 const records = { pullUps: 0, pushUps: 0, dips: 0 };
-                (athlete.performanceHistory || []).forEach(row => {
-                    const field = row.field || getExerciseFieldName(row.exercises?.name || '');
-                    if (Object.prototype.hasOwnProperty.call(records, field) && performanceSeason(row.recorded_at) && Number.isFinite(Number(row.value))) {
-                        records[field] = Math.max(records[field], Number(row.value));
-                    }
-                });
+                for (const { field, value } of datedMeasurements(athlete)) {
+                    records[field] = Math.max(records[field], value);
+                }
                 allTimeRecords[athlete.id] = records;
             });
         }
@@ -2290,8 +2439,6 @@
                 } else if (goal.setDate && !goal.startDate) {
                     goal.startDate = goal.setDate;
                 }
-
-                // completionDate field removed - using 'completed' boolean from Supabase instead
             });
 
             if (migrated > 0) {
@@ -2443,16 +2590,16 @@
         // Feature 003 - US3: Goal Creation Functions
 
         // Открыть модал создания цели
-        function openGoalCreateModal(studentId, studentName) {
+        function openGoalCreateModal(studentId) {
+            const studentName = athletesData.find(athlete => athlete.id == studentId)?.name || '';
             console.log('🎯 Opening goal creation modal for:', studentName);
 
+            document.getElementById('goalCreateForm').reset();
             document.getElementById('createGoalStudentId').value = studentId;
             document.getElementById('createGoalStudentName').value = studentName;
 
             populateExerciseDropdown();
 
-            document.getElementById('goalCreateForm').reset();
-            document.getElementById('createGoalStudentName').value = studentName;
             document.getElementById('goalCreateErrors').style.display = 'none';
 
             // Set default dates (today + 30 days)
@@ -2577,8 +2724,8 @@
                 const displayText = `${exercise.name} ${typeLabel} ${score}`;
                 
                 return `
-                    <div class="dropdown-item" onclick="selectExercise('${exercise.id}', '${exercise.name.replace(/'/g, "\\'")}')">
-                        ${displayText}
+                    <div class="dropdown-item" data-name="${escapeHtml(exercise.name)}" onclick="selectExercise('${exercise.id}', this.dataset.name)">
+                        ${escapeHtml(displayText)}
                     </div>
                 `;
             }).join('');
@@ -2701,17 +2848,16 @@
                 timestamp: new Date().toISOString()
             });
             if (!saveToLocalStorage()) {
+                pendingChanges.pop();
+                goalsData.pop();
                 alert('Не удалось сохранить изменения на устройстве. Не закрывайте приложение; освободите место и повторите сохранение.');
                 return;
             }
 
             // Update UI
             updatePendingIndicator();
-            const athleteCard = document.querySelector(`[data-athlete-id="${studentId}"]`);
-            if (athleteCard && athleteCard.classList.contains('expanded')) {
-                // Refresh athlete details if card is expanded
-                showAthleteDetails(studentId);
-            }
+            if (document.getElementById('athleteModal').classList.contains('show')) showAthleteDetails(studentId);
+            renderAthletes();
 
             // Close modal
             closeGoalCreateModal();
@@ -2745,30 +2891,20 @@
                 return;
             }
 
-            // Обновляем цель
-            goal.startDate = startDate;
-            goal.setDate = startDate; // Поддержка обоих полей
-            goal.endDate = endDate;
-            goal.updatedAt = new Date().toISOString();
-
-            // Сохраняем в localStorage
-            console.log('💾 Цель обновлена в localStorage:', goal.id);
-
-            // Добавляем в очередь синхронизации
-            pendingChanges.push({
+            const changes = { startDate, endDate, updatedAt: new Date().toISOString() };
+            const nextGoals = goalsData.map(g => g === goal ? { ...g, ...changes, setDate: startDate } : g);
+            const queue = pendingChanges.concat({
                 type: 'goal_edit',
                 goalId: goal.id,
-                changes: {
-                    startDate: goal.startDate,
-                    endDate: goal.endDate,
-                    updatedAt: goal.updatedAt
-                },
-                timestamp: new Date().toISOString()
+                changes,
+                timestamp: changes.updatedAt
             });
-            if (!saveToLocalStorage()) {
+            if (!saveToLocalStorage({ athletesData, pendingChanges: queue, exercisesData, goalsData: nextGoals })) {
                 alert('Не удалось сохранить изменения на устройстве. Не закрывайте приложение; освободите место и повторите сохранение.');
                 return;
             }
+            goalsData = nextGoals;
+            pendingChanges = queue;
             console.log('📤 Изменение добавлено в очередь синхронизации');
 
             // Обновляем UI
@@ -2906,6 +3042,12 @@
                 goalsData = state ? state.goalsData : JSON.parse(localStorage.getItem('goalsData') || '[]');
                 if (!Array.isArray(exercisesData) || !Array.isArray(goalsData)) throw new Error('Повреждён локальный справочник');
                 pendingChanges = savedChanges;
+                // В старых снимках возврат в работу очищал только дату. Учтём его до очистки очереди.
+                for (const change of pendingChanges) {
+                    if (change.type !== 'goal' || change.action !== 'uncomplete') continue;
+                    const goal = goalsData.find(g => g.id == change.goalId);
+                    if (goal && goal.status !== 'cancelled' && goal.completionDate === null) setGoalCompletion(goal, false);
+                }
                 try { logHistory = JSON.parse(localStorage.getItem('logHistory') || '[]'); }
                 catch (_) { logHistory = []; } // Ошибка диагностического журнала не затрагивает замеры.
 
@@ -2926,19 +3068,19 @@
             }
         }
 
-        function saveToLocalStorage() {
+        function saveToLocalStorage(snapshot = { athletesData, pendingChanges, exercisesData, goalsData }) {
             if (!hasStorageWriteLock) return false;
             try {
                 localStorage.setItem('logHistory', JSON.stringify(logHistory));
                 localStorage.setItem('lastSaved', new Date().toISOString());
                 // Один атомарный commit: замер и событие отправки нельзя сохранить порознь.
-                localStorage.setItem('seasonStateV1', JSON.stringify({ athletesData, pendingChanges, exercisesData, goalsData }));
+                localStorage.setItem('seasonStateV1', JSON.stringify(snapshot));
 
                 console.log('💾 Сохранено в localStorage:', {
-                    athletes: athletesData.length,
-                    exercises: exercisesData.length,
-                    goals: goalsData.length,
-                    pending: pendingChanges.length,
+                    athletes: snapshot.athletesData.length,
+                    exercises: snapshot.exercisesData.length,
+                    goals: snapshot.goalsData.length,
+                    pending: snapshot.pendingChanges.length,
                     logs: logHistory.length
                 });
                 return true;
@@ -3185,7 +3327,85 @@
             statsBar.innerHTML = `${groupStats} ${noGroupStats ? '<span style="color: #4b4f62;">•</span>' : ''} ${noGroupStats} <span style="color: #4b4f62;">•</span> ${totalStats}`;
         }
 
+        function escapeHtml(value) {
+            return String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;')
+                .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+        }
+
+        function getAthleteGoals(athlete) {
+            return goalsData.filter(goal => goal.studentId == athlete.id);
+        }
+
+        function isGoalCompleted(goal) {
+            return Boolean(goal.completionDate || goal.completed || goal.status === 'completed');
+        }
+
+        function isActiveGoal(goal) {
+            return goal.status !== 'cancelled' && !isGoalCompleted(goal);
+        }
+
+        function showRosterView(view) {
+            rosterView = view;
+            document.body.classList.toggle('goals-open', view === 'goals');
+            document.querySelectorAll('.nav-item').forEach(item => {
+                const active = item.dataset.nav === view;
+                item.classList.toggle('active', active);
+                if (active) item.setAttribute('aria-current', 'page');
+                else item.removeAttribute('aria-current');
+            });
+            return renderAthletes();
+        }
+
+        function renderGoalsSummary(container, athletes) {
+            const now = new Date();
+            const currentMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+            const table = document.createElement('table');
+            table.className = 'goals-summary';
+            table.innerHTML = `
+                <caption>Цели и замеры<span>Последние результаты без допвеса</span></caption>
+                <thead><tr>
+                    <th scope="col">Ученик и цель</th>
+                    <th scope="col" aria-label="Подтягивания">Подтяг.</th>
+                    <th scope="col" aria-label="Отжимания от пола">От пола</th>
+                    <th scope="col" aria-label="Отжимания на брусьях">Брусья</th>
+                </tr></thead>`;
+            const body = table.createTBody();
+            for (const athlete of athletes) {
+                const row = body.insertRow();
+                const name = document.createElement('th');
+                name.scope = 'row';
+                const button = document.createElement('button');
+                button.textContent = `${athlete.lastName} ${athlete.firstName}`.trim();
+                button.addEventListener('click', () => showAthleteDetails(athlete.id));
+                const goals = getAthleteGoals(athlete).filter(isActiveGoal);
+                for (const goal of goals.length ? goals : [null]) {
+                    const title = document.createElement('span');
+                    title.textContent = goal ? goal.exerciseName || 'Элемент не указан' : 'Нет цели';
+                    if (!goal) title.className = 'no-data';
+                    button.append(title);
+                }
+                name.append(button);
+                row.append(name);
+
+                const latest = latestBasicMeasurements(athlete, currentMonth);
+                for (const { field } of JOURNAL_EXERCISES) {
+                    const cell = row.insertCell();
+                    const result = latest[field];
+                    cell.textContent = result?.value ?? '—';
+                    if (!result) cell.className = 'no-data';
+                    if (result && result.month !== currentMonth) {
+                        const date = document.createElement('time');
+                        date.dateTime = result.month;
+                        date.textContent = `${result.month.slice(5)}.${result.month.slice(0, 4)}`;
+                        cell.append(date);
+                    }
+                }
+            }
+            container.replaceChildren(table);
+        }
+
         async function renderAthletes() {
+            const renderId = ++rosterRenderId;
             const container = document.getElementById('athletesList');
             const searchTerm = document.getElementById('searchInput').value.toLowerCase();
 
@@ -3239,6 +3459,7 @@
 
             // T045: Apply subscription filter (async)
             filtered = await filterBySubscriptionHistory(filtered);
+            if (renderId !== rosterRenderId) return;
 
             if (filtered.length === 0) {
                 container.innerHTML = `
@@ -3251,6 +3472,11 @@
                 return;
             }
 
+            if (rosterView === 'goals') {
+                renderGoalsSummary(container, filtered);
+                return;
+            }
+
             container.innerHTML = filtered.map(athlete => {
                 const seasonPullUps = Math.max(...Object.values(athlete.records?.pullUps || {}), 0);
                 const seasonPushUps = Math.max(...Object.values(athlete.records?.pushUps || {}), 0);
@@ -3260,8 +3486,8 @@
                 const allTime = allTimeRecords[athlete.id] || { pullUps: 0, pushUps: 0, dips: 0 };
                 const allTimeMax = Math.max(allTime.pullUps, allTime.pushUps, allTime.dips);
 
-                const athleteGoals = goalsData.filter(g => g.studentId == athlete.id);
-                const activeGoals = athleteGoals.filter(g => !g.completed); // Use Supabase 'completed' field
+                const athleteGoals = getAthleteGoals(athlete);
+                const activeGoals = athleteGoals.filter(isActiveGoal);
 
                 const hasPending = pendingChanges.some(c =>
                     (c.type === 'athlete' && c.athleteId == athlete.id) ||
@@ -3272,7 +3498,7 @@
                     <div class="athlete-card" onclick="showAthleteDetails('${athlete.id}')">
                         <div class="athlete-header">
                             <div class="athlete-name">
-                                ${athlete.lastName} ${athlete.firstName}
+                                ${escapeHtml(athlete.lastName)} ${escapeHtml(athlete.firstName)}
                                 ${hasPending ? '<span class="pending-badge">⏳</span>' : ''}
                             </div>
                             <div class="athlete-record">
@@ -3383,7 +3609,7 @@
             const athlete = athletesData.find(a => a.id == id);
             if (!athlete) return;
 
-            const athleteGoals = goalsData.filter(g => g.studentId == athlete.id);
+            const athleteGoals = getAthleteGoals(athlete);
 
             const seasonPullUps = Math.max(...Object.values(athlete.records?.pullUps || {}), 0);
             const seasonPushUps = Math.max(...Object.values(athlete.records?.pushUps || {}), 0);
@@ -3455,34 +3681,35 @@
                     <div class="goals-section">
                         <div class="section-title">Цели (${athleteGoals.length})</div>
                         ${athleteGoals.map(goal => {
-                            const isCompleted = goal.completionDate && goal.completionDate !== '';
+                            const isCancelled = goal.status === 'cancelled';
+                            const isCompleted = isGoalCompleted(goal);
                             const hasPending = pendingChanges.some(c => c.type === 'goal' && c.goalId == goal.id);
                             return `
                                 <div class="goal-card ${isCompleted ? 'completed' : ''}" style="position: relative; cursor: pointer;" onclick="openGoalEditModal('${goal.id}'); event.stopPropagation();">
                                     ${hasPending ? '<span class="pending-badge" style="position: absolute; top: 10px; right: 10px;">⏳</span>' : ''}
-                                    <div class="goal-title">${goal.exerciseName} ✏️</div>
+                                    <div class="goal-title">${escapeHtml(goal.exerciseName || 'Элемент не указан')} ✏️</div>
                                     <div class="goal-date">
                                         📅 ${formatDate(goal.setDate || goal.startDate)}
-                                        ${isCompleted ? ` • ✅ ${formatDate(goal.completionDate || goal.endDate)}` : ' • ⏳ В процессе'}
+                                        ${isCancelled ? ' • Отменена' : isCompleted ? ` • ✅ ${formatDate(goal.completionDate || goal.endDate)}` : ' • ⏳ В процессе'}
                                     </div>
-                                    ${goal.notes ? `<div style="font-size: 12px; color: #8b8f9f; margin-top: 5px;">💬 ${goal.notes}</div>` : ''}
-                                    <button class="action-btn" onclick="toggleGoalComplete('${goal.id}', ${!isCompleted}); event.stopPropagation();" style="margin-top: 8px;">
+                                    ${goal.notes ? `<div style="font-size: 12px; color: #8b8f9f; margin-top: 5px;">💬 ${escapeHtml(goal.notes)}</div>` : ''}
+                                    ${isCancelled ? '' : `<button class="action-btn" onclick="toggleGoalComplete('${goal.id}', ${!isCompleted}); event.stopPropagation();" style="margin-top: 8px;">
                                         ${isCompleted ? '↩️ Отменить выполнение' : '✅ Отметить выполненной'}
-                                    </button>
+                                    </button>`}
                                     <button class="action-btn" onclick="deleteGoal('${goal.id}'); event.stopPropagation();" style="margin-top: 8px; background: #dc2626; color: white;">
                                         🗑️ Удалить цель
                                     </button>
                                 </div>
                             `;
                         }).join('')}
-                        <button class="add-goal-button" onclick="openGoalCreateModal('${athlete.id}', '${athlete.name}'); event.stopPropagation();" style="width: 100%; padding: 12px; margin-top: 10px; background: #2a2d3a; color: #8b8f9f; border: 1px dashed #3a3d4a; border-radius: 8px; font-size: 14px; cursor: pointer; transition: all 0.2s;">
+                        <button class="add-goal-button" onclick="openGoalCreateModal('${athlete.id}'); event.stopPropagation();" style="width: 100%; padding: 12px; margin-top: 10px; background: #2a2d3a; color: #8b8f9f; border: 1px dashed #3a3d4a; border-radius: 8px; font-size: 14px; cursor: pointer; transition: all 0.2s;">
                             ➕ Добавить цель
                         </button>
                     </div>
                 ` : `
                     <div style="text-align: center; padding: 20px; color: #6b6f82;">
                         <div style="margin-bottom: 15px;">Целей пока нет</div>
-                        <button class="add-goal-button" onclick="openGoalCreateModal('${athlete.id}', '${athlete.name}'); event.stopPropagation();" style="padding: 12px 20px; background: #2a2d3a; color: #8b8f9f; border: 1px dashed #3a3d4a; border-radius: 8px; font-size: 14px; cursor: pointer; transition: all 0.2s;">
+                        <button class="add-goal-button" onclick="openGoalCreateModal('${athlete.id}'); event.stopPropagation();" style="padding: 12px 20px; background: #2a2d3a; color: #8b8f9f; border: 1px dashed #3a3d4a; border-radius: 8px; font-size: 14px; cursor: pointer; transition: all 0.2s;">
                             ➕ Добавить первую цель
                         </button>
                     </div>
@@ -3494,16 +3721,18 @@
             document.getElementById('athleteModal').classList.add('show');
         }
 
-        // Переключение статуса цели
+        function setGoalCompletion(goal, completed) {
+            goal.completed = completed;
+            goal.status = completed ? 'completed' : 'active';
+            goal.completionDate = completed ? new Date().toISOString().split('T')[0] : null;
+        }
+
         function toggleGoalComplete(goalId, markAsComplete) {
             const goal = goalsData.find(g => g.id == goalId);
             if (!goal) return;
 
-            if (markAsComplete) {
-                goal.completionDate = new Date().toISOString().split('T')[0];
-            } else {
-                goal.completionDate = null;
-            }
+            const previous = { completed: goal.completed, status: goal.status, completionDate: goal.completionDate };
+            setGoalCompletion(goal, markAsComplete);
 
             // Добавляем в очередь на синхронизацию
             pendingChanges.push({
@@ -3515,7 +3744,12 @@
 
             console.log(`${markAsComplete ? '✅' : '↩️'} Цель "${goal.exerciseName}" ${markAsComplete ? 'выполнена' : 'возвращена в работу'} (ID: ${goalId})`);
 
-            saveToLocalStorage();
+            if (!saveToLocalStorage()) {
+                pendingChanges.pop();
+                Object.assign(goal, previous);
+                alert('Не удалось сохранить изменение цели. Освободите место и повторите действие.');
+                return;
+            }
 
             // Обновляем отображение
             const athlete = athletesData.find(a =>
@@ -3556,7 +3790,12 @@
                 action: 'delete'
             });
 
-            saveToLocalStorage();
+            if (!saveToLocalStorage()) {
+                pendingChanges.pop();
+                goalsData.splice(goalIndex, 0, goal);
+                alert('Не удалось сохранить изменение цели. Освободите место и повторите действие.');
+                return;
+            }
 
             // Обновляем отображение
             if (athlete) {
@@ -3639,7 +3878,7 @@
                     return `
                         <div class="month-item">
                             <div class="month-label">${month}</div>
-                            <input type="number" class="month-input" id="${type}-${month}" value="${value}" min="0" placeholder="0">
+                            <input type="number" class="month-input" id="${type}-${month}" value="${value}" min="0">
                         </div>
                     `;
                 }).join('');
@@ -3711,10 +3950,11 @@
                 startDate: goal.start_date,
                 setDate: goal.start_date, // Dual field support
                 endDate: goal.end_date,
-                completionDate: goal.completed ? goal.end_date : '',
+                completed: goal.completed,
+                completionDate: goal.completionDate || (goal.completed ? goal.end_date : ''),
                 description: goal.description || '',
                 notes: goal.description || '',
-                status: goal.completed ? 'completed' : 'active',
+                status: goal.status || (goal.completed ? 'completed' : 'active'),
                 targetValue: goal.target_value,
                 createdAt: goal.created_at,
                 updatedAt: goal.updated_at
@@ -3848,55 +4088,37 @@
                 refreshCurrentSeason();
                 if (!hasStorageWriteLock) throw new Error('Окно больше не может изменять данные');
 
+                // Во время загрузки тренер мог изменить цель, группу или расписание.
+                if (pendingChanges.some(change => !isLegacyPerformanceChange(change))) {
+                    throw new Error('Новые локальные изменения сохранены. Повторите синхронизацию.');
+                }
+
                 // Step 3: Transform data to PWA format
                 console.log('🔄 Трансформация данных...');
 
-                // Transform athletes with performances
-                athletesData = athletes.map(athlete => transformSupabaseAthlete(athlete, performances));
-                
-                // 🔍 DEBUG: Log transformed Baigozin
-                const transformedBaigozin = athletesData.find(a => a.name && a.name.includes('Байгозин'));
-                if (transformedBaigozin) {
-                    console.log('🔍 DEBUG Байгозин после трансформации:', {
-                        name: transformedBaigozin.name,
-                        group: transformedBaigozin.group,
-                        schedule: transformedBaigozin.schedule,
-                        rank_start: transformedBaigozin.rank_start
-                    });
-                }
-
-                // Transform exercises (simple mapping)
-                exercisesData = exercises.map(ex => ({
-                    id: ex.id,
-                    name: ex.name,
-                    type: ex.type,
-                    category: ex.category,
-                    unit: ex.unit || 'count',
-                    score: ex.score || 0
-                }));
-                console.log('🔢 Загружено упражнений с баллами:', exercisesData.filter(e => e.score > 0).length);
-
-                // Transform goals with JOIN data
-                goalsData = goals.map(goal => transformSupabaseGoal(
-                    goal,
-                    goal.athletes?.name || 'Unknown',
-                    goal.exercises?.name || 'Unknown'
-                ));
-
-                // Step 4: Save to localStorage
-                if (!saveToLocalStorage()) throw new Error('Не удалось сохранить загруженную историю на устройстве');
+                const snapshot = {
+                    athletesData: athletes.map(athlete => transformSupabaseAthlete(athlete, performances)),
+                    exercisesData: exercises.map(ex => ({
+                        id: ex.id,
+                        name: ex.name,
+                        type: ex.type,
+                        category: ex.category,
+                        unit: ex.unit || 'count',
+                        score: ex.score || 0
+                    })),
+                    goalsData: goals.map(goal => transformSupabaseGoal(
+                        goal, goal.athletes?.name || 'Unknown', goal.exercises?.name || 'Unknown'
+                    )),
+                    pendingChanges
+                };
+                if (!saveToLocalStorage(snapshot)) throw new Error('Не удалось сохранить загруженную историю на устройстве');
+                athletesData = snapshot.athletesData;
+                exercisesData = snapshot.exercisesData;
+                goalsData = snapshot.goalsData;
                 calculateAllTimeRecords();
                 updateSeasonDataNotice();
                 renderJournalTable();
-                
-                // 🔍 DEBUG: Log data before render
-                console.log('🔍 DEBUG: athletesData перед renderAthletes():', athletesData.length);
-                console.log('🔍 DEBUG: Первый спортсмен:', athletesData[0]);
-                
-                renderAthletes();
-                
-                // 🔍 DEBUG: Log after render
-                console.log('🔍 DEBUG: renderAthletes() вызван успешно');
+                await renderAthletes();
 
                 // Success state
                 button.classList.remove('syncing');
@@ -3935,7 +4157,7 @@
             } finally {
                 isSyncing = false;
                 button.disabled = !hasStorageWriteLock || !seasonDataReady || !navigator.onLine;
-                updatePendingIndicator();
+                if (!button.classList.contains('error')) updatePendingIndicator();
             }
         }
 
@@ -3945,11 +4167,8 @@
             const errors = [];
             const successfulChanges = [];
 
-            // Coalesce changes (merge multiple edits to same entity)
-            const coalescedChanges = coalescePendingChanges();
-            console.log(`📊 Оптимизация очереди: ${pendingChanges.length} → ${coalescedChanges.length} изменений`);
-
-            for (const change of coalescedChanges) {
+            // Отправляем снимок в порядке ввода. Создание цели предшествует её правкам.
+            for (const change of pendingChanges.slice()) {
                 if (!hasStorageWriteLock) throw new Error('Окно больше не может синхронизировать данные');
                 if (isLegacyPerformanceChange(change)) continue;
                 try {
@@ -4496,12 +4715,6 @@
                 const athlete = athletesData.find(a => a.id == id);
                 if (!athlete) return;
 
-                // Обновляем группу, расписание и разряды
-                const groupValue = document.getElementById('recordsGroup').value;
-                console.log('🔍 DEBUG Форма: выбранная группа =', groupValue);
-                athlete.group = groupValue;
-                athlete.schedule = document.getElementById('recordsSchedule').value.trim();
-                console.log('🔍 DEBUG После присвоения: athlete.group =', athlete.group);
                 const rankStartValue = document.getElementById('recordsRankStart').value;
                 const rankEndValue = document.getElementById('recordsRankEnd').value;
 
@@ -4519,46 +4732,27 @@
                     return;
                 }
 
-                athlete.rank_start = rankStartValue === '' ? null : rankStartValue;
-                athlete.rank_end = rankEndValue === '' ? null : rankEndValue;
-
-                console.log('🏆 Сохранение разрядов:', athlete.rank_start, '→', athlete.rank_end);
+                const studentData = {
+                    id: athlete.id,
+                    group: document.getElementById('recordsGroup').value,
+                    schedule: document.getElementById('recordsSchedule').value.trim(),
+                    rank_start: rankStartValue === '' ? null : rankStartValue,
+                    rank_end: rankEndValue === '' ? null : rankEndValue
+                };
 
                 try {
-                    queuePerformanceValues(athlete, MONTHS.flatMap((month, monthIndex) =>
+                    const values = MONTHS.flatMap((month, monthIndex) =>
                         ['pullUps', 'pushUps', 'dips'].map(field => {
                             const input = document.getElementById(`${field}-${month}`).value.trim();
                             return { monthIndex, field, value: input === '' ? null : Number(input) };
                         })
-                    ), recordsEditingSeason);
+                    );
+                    if (!savePerformanceEdit(athlete, values, recordsEditingSeason, studentData)) {
+                        alert('Не удалось сохранить замеры на устройстве. Не закрывайте приложение; освободите место и повторите сохранение.');
+                        return;
+                    }
                 } catch (error) {
                     alert(error.message);
-                    return;
-                }
-
-                // Добавляем в очередь на синхронизацию
-                const studentData = {
-                    id: athlete.id,
-                    group: athlete.group,
-                    schedule: athlete.schedule,
-                    rank_start: athlete.rank_start,
-                    rank_end: athlete.rank_end
-                };
-
-                console.log('🔍 DEBUG studentData перед добавлением в pendingChanges:', studentData);
-                console.log('🔍 DEBUG studentData.group =', studentData.group);
-
-                pendingChanges.push({
-                    type: 'athlete',
-                    athleteId: athlete.id,
-                    athleteName: `${athlete.lastName} ${athlete.firstName}`,
-                    data: studentData
-                });
-                
-                console.log('🔍 DEBUG pendingChanges после добавления:', pendingChanges);
-
-                if (!saveToLocalStorage()) {
-                    alert('Не удалось сохранить замеры на устройстве. Не закрывайте приложение; освободите место и повторите сохранение.');
                     return;
                 }
                 renderAthletes();
@@ -5068,7 +5262,7 @@
                     return `
                         <div class="detail-athlete-row" onclick="openAthleteDetails('${athlete.id}')" style="cursor: pointer;">
                             <div style="display: flex; flex-direction: column; gap: 4px; flex: 1;">
-                                <div class="detail-athlete-name">${athlete.name}</div>
+                                <div class="detail-athlete-name">${escapeHtml(athlete.name)}</div>
                                 ${levelDisplay}
                             </div>
                             <div class="detail-athlete-records" style="color: #4c9eff; font-weight: 600;">${performanceCount} результатов</div>
@@ -5293,7 +5487,7 @@
             } else {
                 listContainer.innerHTML = athletes.map(athlete => `
                     <div class="no-group-athlete-item">
-                        <div class="no-group-athlete-name">${athlete.name}</div>
+                        <div class="no-group-athlete-name">${escapeHtml(athlete.name)}</div>
                         <select class="form-select" onchange="assignGroup('${athlete.id}', this.value)" style="max-width: 120px;">
                             <option value="">Выбрать группу...</option>
                             ${AVAILABLE_GROUPS.map(group => `
@@ -5813,6 +6007,11 @@
         }
 
         function closeJournalView() {
+            const edit = journalEditingCell;
+            if (edit?.input?.value.trim()) {
+                saveJournalCellValue(edit.athleteId, edit.exerciseField, edit.input.value);
+                if (journalEditingCell) return; // Оставить ввод для повтора при ошибке.
+            }
             console.log('📓 Закрытие журнала');
 
             const journalView = document.getElementById('journal-view');
@@ -5826,9 +6025,7 @@
             // Сбросить состояние редактирования
             journalEditingCell = null;
 
-            document.querySelectorAll('.nav-item').forEach(item => item.classList.remove('active'));
-            const athletesNav = document.querySelector('.nav-item[data-nav="athletes"]');
-            if (athletesNav) athletesNav.classList.add('active');
+            showRosterView(rosterView);
         }
 
         // === Group Chips ===
@@ -5914,8 +6111,8 @@
                 filtered = filtered.filter(a => {
                     const perf = a.performance && a.performance[monthIndex];
                     const val = perf ? perf[f] : undefined;
-                    if (m === 'has') return val !== undefined && val !== null && val > 0;
-                    if (m === 'missing') return val === undefined || val === null || val === 0;
+                    if (m === 'has') return val != null;
+                    if (m === 'missing') return val == null;
                     return true;
                 });
             }
@@ -5974,7 +6171,7 @@
                 if (a.status && a.status !== 'active') return false;
                 const perf = a.performance && a.performance[monthIndex];
                 if (!perf) return false;
-                return (perf.pullUps > 0) || (perf.pushUps > 0) || (perf.dips > 0);
+                return JOURNAL_EXERCISES.some(({ field }) => perf[field] != null);
             }).length;
 
             updateJournalCounter(withValues, totalForCounter);
@@ -6003,7 +6200,7 @@
                 cells += `<td><div class="journal-cell${isEmpty ? ' journal-cell--empty' : ''}" onclick="startJournalCellEdit('${athlete.id}', '${ex.field}')"><div class="journal-cell__value">${displayVal}</div>${recordHtml}</div></td>`;
             });
 
-            return `<tr>${'<td>' + nameDisplay + '</td>'}${cells}</tr>`;
+            return `<tr><td>${escapeHtml(nameDisplay)}</td>${cells}</tr>`;
         }
 
         function updateJournalCounter(withValues, total) {
@@ -6051,6 +6248,8 @@
                 const cellDiv = cells[exIdx + 1]?.querySelector('.journal-cell');
                 if (cellDiv && cellDiv.getAttribute('onclick')?.includes(athleteId)) {
                     const input = document.createElement('input');
+                    const edit = journalEditingCell;
+                    edit.input = input;
                     input.type = 'number';
                     input.inputMode = 'numeric';
                     input.pattern = '[0-9]*';
@@ -6069,8 +6268,9 @@
 
                     input.addEventListener('blur', () => {
                         // Небольшая задержка чтобы не конфликтовать с Enter
-                        setTimeout(() => {
-                            if (journalEditingCell && journalEditingCell.athleteId === athleteId && journalEditingCell.exerciseField === exerciseField) {
+                        clearTimeout(edit.blurTimer);
+                        edit.blurTimer = setTimeout(() => {
+                            if (journalEditingCell === edit && edit.blurTimer != null) {
                                 if (input.value.trim() === '') {
                                     cancelJournalCellEdit();
                                 } else {
@@ -6092,6 +6292,8 @@
         function saveJournalCellValue(athleteId, exerciseField, rawValue) {
             const edit = journalEditingCell;
             if (!edit || edit.athleteId !== athleteId || edit.exerciseField !== exerciseField) return;
+            clearTimeout(edit.blurTimer);
+            edit.blurTimer = null;
             if (!canEditPerformances(edit.season)) {
                 cancelJournalCellEdit();
                 return;
@@ -6099,13 +6301,12 @@
             const athlete = athletesData.find(a => a.id === athleteId);
             if (!athlete || rawValue.trim() === '') return;
             try {
-                queuePerformanceValues(athlete, [{ monthIndex: edit.monthIndex, field: exerciseField, value: Number(rawValue) }], edit.season);
+                if (!savePerformanceEdit(athlete, [{ monthIndex: edit.monthIndex, field: exerciseField, value: Number(rawValue) }], edit.season)) {
+                    alert('Не удалось сохранить замер на устройстве. Не закрывайте приложение; освободите место и повторите сохранение.');
+                    return;
+                }
             } catch (error) {
                 alert(error.message);
-                return;
-            }
-            if (!saveToLocalStorage()) {
-                alert('Не удалось сохранить замер на устройстве. Не закрывайте приложение; освободите место и повторите сохранение.');
                 return;
             }
             updatePendingIndicator();
