@@ -7,11 +7,15 @@
  * - Получает токен через API ключ
  * - Загружает активные абонементы за текущий сезон
  * - Определяет активность по наличию действующего абонемента
- * - Сохраняет через save_athlete_with_validation()
+ * - Переносит однозначную основную группу из групповых программ
  */
 
 import { createClient } from '@supabase/supabase-js';
+import { readFile } from 'node:fs/promises';
 import dotenv from 'dotenv';
+import {
+  normalizeAthleteName, readPrimaryGroups, resolveSubscriptionOwners, selectAthlete
+} from './moyklass-groups.js';
 
 dotenv.config();
 
@@ -72,6 +76,26 @@ async function getToken() {
   return data.accessToken;
 }
 
+async function fetchPrimaryGroups(token) {
+  const index = await readFile(new URL('../index.html', import.meta.url), 'utf8');
+  const lists = [...index.matchAll(/const AVAILABLE_GROUPS\s*=\s*\[([^\]]+)\]/g)];
+  if (lists.length !== 1) throw new Error('Coach group catalog could not be read');
+  const supported = new Set(lists[0][1].split(',').map(entry => entry.trim().slice(1, -1)));
+  if (!supported.size || [...supported].some(name => !/^[МА]-[0-9]{1,4}$/.test(name))) {
+    throw new Error('Invalid Coach group catalog');
+  }
+  return readPrimaryGroups(async (endpoint, params) => {
+    const response = await fetch(`${MOYKLASS_BASE_URL}/company/${endpoint}?${params}`, {
+      headers: { 'x-access-token': token },
+      signal: AbortSignal.timeout(20000)
+    });
+    if (!response.ok) throw new Error(`Group ${endpoint}: HTTP ${response.status}`);
+    const data = await response.json();
+    await sleep(250);
+    return data;
+  }, supported);
+}
+
 /**
  * Fetch ALL subscriptions with pagination (not just active)
  * Then filter by season dates client-side
@@ -80,6 +104,8 @@ async function fetchActiveSubscriptions(token) {
   const subscriptions = [];
   const limit = 100;
   let offset = 0;
+  let total;
+  const seen = new Set();
 
   // Calculate current season: Sept 1 - Aug 31
   const today = new Date();
@@ -110,13 +136,25 @@ async function fetchActiveSubscriptions(token) {
     }
 
     const data = await response.json();
-    const batch = data.subscriptions || [];
+    const batch = data.subscriptions;
+    const count = data.stats?.totalItems;
+    if (!Array.isArray(batch) || !Number.isSafeInteger(count) || count < 0
+      || (total !== undefined && count !== total) || offset + batch.length > count) {
+      throw new Error('Incomplete or changing MoyKlass subscription history');
+    }
+    total = count;
+    for (const sub of batch) {
+      if (!Number.isSafeInteger(sub.id) || !Number.isSafeInteger(sub.userId) || seen.has(sub.id)) {
+        throw new Error('Invalid or overlapping MoyKlass subscription history');
+      }
+      seen.add(sub.id);
+    }
 
     subscriptions.push(...batch);
 
-    if (batch.length < limit) break;
-
-    offset += limit;
+    offset += batch.length;
+    if (offset === total) break;
+    if (!batch.length) throw new Error('Incomplete MoyKlass subscription history');
     await sleep(250); // Rate limiting
   }
 
@@ -148,7 +186,7 @@ async function fetchActiveSubscriptions(token) {
   });
   console.log('📋 По статусам:', statusCounts);
 
-  return seasonSubscriptions;
+  return { seasonSubscriptions, history: subscriptions };
 }
 
 /**
@@ -279,6 +317,30 @@ function sleep(ms) {
 // SUPABASE SYNC FUNCTIONS
 // ============================================
 
+async function readCoachTable(table, columns) {
+  const pageSize = 500;
+  const rows = new Map();
+  let total;
+  while (true) {
+    const offset = rows.size;
+    const { data, error, count } = await supabase.from(table)
+      .select(columns, { count: 'exact' })
+      .order('id')
+      .range(offset, offset + pageSize - 1);
+    if (error || !Array.isArray(data) || !Number.isSafeInteger(count) || count < 0
+      || (total !== undefined && total !== count) || offset + data.length > count) {
+      throw new Error(`Could not read all WU Coach ${table}`);
+    }
+    total = count;
+    for (const row of data) {
+      if (typeof row.id !== 'string' || rows.has(row.id)) throw new Error(`Invalid WU Coach ${table} row`);
+      rows.set(row.id, row);
+    }
+    if (rows.size === total) return rows;
+    if (!data.length) throw new Error(`Incomplete WU Coach ${table}`);
+  }
+}
+
 /**
  * Sync subscription records to Supabase
  * Uses upsert logic to avoid duplicates
@@ -293,7 +355,7 @@ async function syncSubscriptionsToSupabase(athleteId, subscriptions) {
       // Check if subscription already exists
       const { data: existing, error: checkError } = await supabase
         .from('subscriptions')
-        .select('id')
+        .select('id,athlete_id')
         .eq('moyklass_subscription_id', String(sub.id))
         .maybeSingle();
 
@@ -307,27 +369,28 @@ async function syncSubscriptionsToSupabase(athleteId, subscriptions) {
         status: mapSubscriptionStatus(sub.statusId)
       };
 
-      if (existing) {
-        // Update existing
-        const { error: updateError } = await supabase
+      if (existing && existing.athlete_id !== athleteId) throw new Error('Subscription belongs to another athlete');
+      const write = existing
+        ? supabase
           .from('subscriptions')
           .update(subscriptionData)
-          .eq('id', existing.id);
-
-        if (updateError) throw updateError;
-      } else {
-        // Insert new
-        const { error: insertError } = await supabase
+          .eq('id', existing.id)
+          .eq('athlete_id', athleteId)
+        : supabase
           .from('subscriptions')
           .insert(subscriptionData);
 
-        if (insertError) throw insertError;
+      const { data: saved, error: saveError } = await write
+        .select('athlete_id,moyklass_subscription_id').single();
+      if (saveError) throw saveError;
+      if (saved.athlete_id !== athleteId || saved.moyklass_subscription_id !== String(sub.id)) {
+        throw new Error('Subscription link could not be confirmed');
       }
 
       syncedCount++;
 
-    } catch (err) {
-      console.error(`  ⚠️  Subscription ${sub.id} sync failed: ${err.message}`);
+    } catch {
+      console.error('⚠️ An individual subscription could not be confirmed');
     }
   }
 
@@ -353,7 +416,7 @@ async function syncAthletesFromMoyklass() {
 
     // 3. Fetch active subscriptions
     console.log('📥 Fetching active subscriptions...');
-    const allSubscriptions = await fetchActiveSubscriptions(token);
+    const { seasonSubscriptions: allSubscriptions, history } = await fetchActiveSubscriptions(token);
     console.log(`📊 Total subscriptions: ${allSubscriptions.length}`);
 
     // 4. Filter by season
@@ -372,20 +435,50 @@ async function syncAthletesFromMoyklass() {
     const usersMap = await fetchUsersMap(userIds, token);
     console.log(`✅ Users data received: ${Object.keys(usersMap).length}\n`);
 
+    const athletes = await readCoachTable('athletes', 'id,name,status,group_name,updated_at');
+    const links = await readCoachTable('subscriptions', 'id,athlete_id,moyklass_subscription_id');
+    const historicalIds = new Set(history.map(sub => String(sub.id)));
+    const owners = resolveSubscriptionOwners(
+      history, [...links.values()].filter(link => historicalIds.has(link.moyklass_subscription_id))
+    );
+    const athleteNames = new Map();
+    for (const athlete of athletes.values()) {
+      const name = normalizeAthleteName(athlete.name);
+      if (!athleteNames.has(name)) athleteNames.set(name, new Set());
+      athleteNames.get(name).add(athlete.id);
+    }
+
+    let groups = new Map();
+    let groupReadFailed = false;
+    try {
+      groups = await fetchPrimaryGroups(token);
+    } catch {
+      groupReadFailed = true;
+      console.error('⚠️ Не удалось подтвердить полный список групп');
+    }
+
+    const nameCounts = new Map();
+    for (const user of Object.values(usersMap)) {
+      if (!user.name) continue;
+      const name = normalizeAthleteName(user.name);
+      nameCounts.set(name, (nameCounts.get(name) || 0) + 1);
+    }
+
     // 7. Sync to Supabase
     console.log('💾 Syncing to Supabase...\n');
 
     let athleteSuccessCount = 0;
     let subscriptionSuccessCount = 0;
+    let groupSuccessCount = 0;
+    let identitySkippedCount = 0;
     let errorCount = 0;
-    const errors = [];
 
     for (const userId of userIds) {
       try {
         const userInfo = usersMap[userId];
 
         if (!userInfo || !userInfo.name) {
-          console.warn(`⚠️  User ${userId}: No name, skipping`);
+          identitySkippedCount++;
           continue;
         }
 
@@ -397,45 +490,51 @@ async function syncAthletesFromMoyklass() {
           ? 'active'
           : 'inactive';
 
-        // Получаем текущее значение group_name, чтобы не затереть его
-        const { data: existingAthlete } = await supabase
-          .from('athletes')
-          .select('group_name')
-          .eq('name', fullName)
-          .maybeSingle();
+        const owner = owners.get(userId);
+        const title = normalizeAthleteName(fullName);
+        const athleteId = selectAthlete(owner, userId, athleteNames.get(title) || [], nameCounts.get(title) === 1);
+        if (!athleteId) {
+          identitySkippedCount++;
+          continue;
+        }
+        let athlete = athletes.get(athleteId);
+        if (owner && !athlete) throw new Error('Linked athlete could not be found');
+        if (!athlete) {
+          const { data, error } = await supabase.from('athletes')
+            .insert({ id: athleteId, name: fullName, status })
+            .select('id,status,group_name,updated_at').single();
+          if (error) throw error;
+          if (data.id !== athleteId) throw new Error('Athlete creation could not be confirmed');
+          athlete = data;
+        }
 
-        const athleteData = {
-          name: fullName,
-          status: status,
-          // ✅ ИСПРАВЛЕНО: ключ 'group' вместо 'group_name' (SQL функция ожидает 'group')
-          ...(existingAthlete?.group_name && { group: existingAthlete.group_name })
-        };
-
-        // Step 1: Save/update athlete
-        const { data: athleteResult, error: athleteError } = await supabase.rpc('save_athlete_with_validation', {
-          p_athlete_data: athleteData
-        });
-
-        if (athleteError) throw athleteError;
-
-        const athleteId = athleteResult?.athlete_id || athleteResult;
-        athleteSuccessCount++;
-
-        // Step 2: Sync subscriptions for this athlete
+        // Confirm the subscription link before assigning a group to a new athlete.
         const userSubscriptions = subscriptionsByUser[userId] || [];
         const syncedSubs = await syncSubscriptionsToSupabase(athleteId, userSubscriptions);
         subscriptionSuccessCount += syncedSubs;
+        if (syncedSubs !== userSubscriptions.length) throw new Error('Some subscriptions could not be synchronized');
+        const group = groups.get(Number(userId));
 
-        console.log(`✅ ${fullName} → ${status} (${syncedSubs} subscriptions)`);
+        const groupChanged = group && group !== athlete.group_name;
+        if (groupChanged || status !== athlete.status) {
+          let query = supabase.from('athletes').update({
+            status,
+            updated_at: new Date().toISOString(),
+            ...(groupChanged ? { group_name: group } : {})
+          }).eq('id', athleteId);
+          query = athlete.updated_at === null ? query.is('updated_at', null) : query.eq('updated_at', athlete.updated_at);
+          const { data, error } = await query.select('id,group_name').single();
+          if (error) throw error;
+          if (data.id !== athleteId || (groupChanged && data.group_name !== group)) {
+            throw new Error('Athlete update could not be confirmed');
+          }
+          if (groupChanged) groupSuccessCount++;
+        }
+        athleteSuccessCount++;
 
-      } catch (err) {
-        console.error(`❌ Error syncing user ${userId}:`, err.message);
+      } catch {
+        console.error('❌ An individual athlete sync could not be confirmed');
         errorCount++;
-        errors.push({
-          userId,
-          name: usersMap[userId]?.name,
-          error: err.message
-        });
       }
     }
 
@@ -448,18 +547,13 @@ async function syncAthletesFromMoyklass() {
     console.log('='.repeat(50));
     console.log(`✅ Athletes synced: ${athleteSuccessCount}`);
     console.log(`✅ Subscriptions synced: ${subscriptionSuccessCount}`);
+    console.log(`✅ Основные группы обновлены: ${groupSuccessCount}`);
+    console.log(`⚠️ Карточки без однозначной привязки пропущены: ${identitySkippedCount}`);
     console.log(`❌ Errors: ${errorCount}`);
-
-    if (errors.length > 0) {
-      console.log('\n❌ Error details:');
-      errors.forEach(err => {
-        console.log(`  User ${err.userId} (${err.name}): ${err.error}`);
-      });
-    }
 
     console.log('='.repeat(50));
 
-    if (errorCount === 0) {
+    if (errorCount === 0 && !groupReadFailed) {
       console.log('🎉 Sync completed successfully!');
       process.exit(0);
     } else {
@@ -468,7 +562,7 @@ async function syncAthletesFromMoyklass() {
     }
 
   } catch (error) {
-    console.error('💥 Critical error:', error);
+    console.error('💥 Critical sync failure:', error.name);
     process.exit(1);
   }
 }

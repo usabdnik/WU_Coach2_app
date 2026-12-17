@@ -8,6 +8,10 @@ on:
   # Возможность запустить вручную одной кнопкой
   workflow_dispatch:
 
+concurrency:
+  group: wu-coach-crm-sync
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
